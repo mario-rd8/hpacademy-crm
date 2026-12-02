@@ -6,8 +6,10 @@ import {
   CheckCheck,
   CheckCircle2,
   Clock,
+  Copy,
   FileText,
   Globe,
+  Link2,
   Loader2,
   MessageCircle,
   MessageSquare,
@@ -72,6 +74,8 @@ const STATUS_BADGE: Record<MessageStatus, { label: string; className: string }> 
   error: { label: 'Erro', className: 'bg-red-50 text-red-700' },
 };
 
+const ADM_BASE_URL = 'https://adm.hpacademy.com.br';
+
 export function LeadDrawer({
   lead,
   stages,
@@ -92,6 +96,13 @@ export function LeadDrawer({
   const [phone, setPhone] = useState(formatPhoneMask(lead.phone));
   const [savingInfo, setSavingInfo] = useState(false);
   const [infoError, setInfoError] = useState<string | null>(null);
+
+  // Link único de Reserva de Vaga Remota (ADM)
+  const [reservationLink, setReservationLink] = useState<string | null>(null);
+  const [reservationStatus, setReservationStatus] = useState<string | null>(null);
+  const [generatingLink, setGeneratingLink] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [reservationError, setReservationError] = useState<string | null>(null);
 
   // Abas internas da gaveta (melhor UX no mobile com uma mão)
   const [section, setSection] = useState<'dispatch' | 'notes' | 'tasks'>('dispatch');
@@ -122,6 +133,9 @@ export function LeadDrawer({
     setName(lead.name);
     setPhone(formatPhoneMask(lead.phone));
     setTasks(lead.tasks);
+    setReservationLink(null);
+    setReservationStatus(null);
+    setReservationError(null);
   }, [lead]);
 
   const fetchDetails = useCallback(async () => {
@@ -189,6 +203,78 @@ export function LeadDrawer({
     currentStage?.slug === 'ganho' || currentStage?.name.toLowerCase() === 'ganho';
 
   const hasInfoChanges = name.trim() !== lead.name || phone !== formatPhoneMask(lead.phone);
+
+  async function handleGenerateReservationLink() {
+    setGeneratingLink(true);
+    setReservationError(null);
+    try {
+      const admDb = supabase.schema('adm');
+      const { data: existingList, error: checkErr } = await admDb
+        .from('reservations')
+        .select('id, token, status')
+        .eq('lead_id', lead.id)
+        .in('status', ['link_gerado', 'reserva_pendente', 'convertida'])
+        .order('created_at', { ascending: false })
+        .limit(1);
+
+      if (checkErr) throw new Error(checkErr.message);
+
+      const existing = existingList?.[0];
+      if (existing && (existing.status === 'reserva_pendente' || existing.status === 'convertida')) {
+        setReservationStatus(existing.status);
+        setReservationLink(`${ADM_BASE_URL}/reserva/${existing.token}`);
+        return;
+      }
+
+      let token = existing?.token as string | undefined;
+      if (!token) {
+        const { data: created, error: insErr } = await admDb
+          .from('reservations')
+          .insert({
+            source: 'crm_link',
+            lead_id: lead.id,
+            status: 'link_gerado',
+            prefill_name: name.trim() || lead.name,
+            prefill_phone: lead.phone,
+            created_by: user?.id ?? null,
+          })
+          .select('token, status')
+          .single();
+
+        if (insErr) throw new Error(insErr.message);
+        token = created.token;
+      }
+
+      const fullUrl = `${ADM_BASE_URL}/reserva/${token}`;
+      setReservationStatus('link_gerado');
+      setReservationLink(fullUrl);
+      await navigator.clipboard.writeText(fullUrl).catch(() => {});
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2000);
+    } catch (err) {
+      setReservationError(
+        err instanceof Error ? err.message : 'Não foi possível gerar o link de reserva.'
+      );
+    } finally {
+      setGeneratingLink(false);
+    }
+  }
+
+  function handleCopyReservationLink() {
+    if (!reservationLink) return;
+    navigator.clipboard.writeText(reservationLink);
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 2000);
+  }
+
+  function handleFillDispatchWithLink() {
+    if (!reservationLink) return;
+    setSelectedTemplateId('');
+    setCustomMessage(
+      `Olá {{nome}}, tudo bem? Segue o link exclusivo para preencher a reserva de vaga na HP Academy:\n\n${reservationLink}\n\nAssim que enviar, nossa equipe confere as turmas e retorna aqui pelo WhatsApp com o plano e os dados de pagamento!`
+    );
+    setSection('dispatch');
+  }
 
   async function handleSaveInfo() {
     setInfoError(null);
@@ -474,6 +560,68 @@ export function LeadDrawer({
                   );
                 })}
               </div>
+            </div>
+
+            {/* Botão Laranja em destaque: Gerar Link Único de Reserva de Vaga (ADM) */}
+            <div className="pt-1 space-y-2">
+              <button
+                type="button"
+                disabled={generatingLink}
+                onClick={handleGenerateReservationLink}
+                className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#eb5b29] hover:bg-[#d44d1f] active:scale-[0.99] text-white font-bold py-2.5 px-4 text-xs uppercase tracking-wide shadow-md shadow-[#eb5b29]/25 disabled:opacity-60 transition-all cursor-pointer"
+              >
+                {generatingLink ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Link2 className="h-4 w-4" />
+                )}
+                {reservationLink ? 'Link de Reserva Gerado' : 'Gerar Link de Reserva de Vaga'}
+              </button>
+
+              {reservationError && (
+                <p className="text-xs font-medium text-red-600">{reservationError}</p>
+              )}
+
+              {reservationLink && (
+                <div className="rounded-xl border border-[#eb5b29]/30 bg-[#eb5b29]/6 p-3 space-y-2">
+                  {reservationStatus === 'reserva_pendente' || reservationStatus === 'convertida' ? (
+                    <p className="text-xs font-bold text-emerald-700 flex items-center gap-1.5">
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      {reservationStatus === 'convertida'
+                        ? 'Reserva já convertida em matrícula no ADM!'
+                        : 'O responsável já preencheu a reserva! Confira na aba Reservas do ADM.'}
+                    </p>
+                  ) : (
+                    <>
+                      <p className="text-[11px] font-semibold text-[#012d63] break-all">
+                        {reservationLink}
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={handleCopyReservationLink}
+                          className="inline-flex items-center gap-1 rounded-lg bg-white border border-[#e5e9f0] hover:border-[#012d63]/40 px-2.5 py-1.5 text-[11px] font-bold text-[#012d63] cursor-pointer"
+                        >
+                          {copiedLink ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-600" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          {copiedLink ? 'Copiado!' : 'Copiar link'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleFillDispatchWithLink}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#012d63] hover:bg-[#001f47] text-white px-2.5 py-1.5 text-[11px] font-bold cursor-pointer"
+                        >
+                          <Send className="h-3 w-3" />
+                          Colar no Disparo WhatsApp
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
