@@ -1,10 +1,12 @@
 import { useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  Download,
   Edit3,
-  ExternalLink,
   FileText,
   Image as ImageIcon,
   Loader2,
+  MessageSquareText,
+  Paperclip,
   Plus,
   Trash2,
   Upload,
@@ -25,6 +27,7 @@ export function MediaLibraryView({ templates, onRefresh }: MediaLibraryViewProps
   const [body, setBody] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [saving, setSaving] = useState(false);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   function openNew() {
@@ -55,6 +58,28 @@ export function MediaLibraryView({ templates, onRefresh }: MediaLibraryViewProps
     }
     setError(null);
     setFile(picked);
+  }
+
+  async function handleDownload(tpl: MediaTemplate) {
+    if (!tpl.file_url) return;
+    setDownloadingId(tpl.id);
+    try {
+      const response = await fetch(tpl.file_url);
+      if (!response.ok) throw new Error('Falha ao baixar arquivo');
+      const blob = await response.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = tpl.file_name || `${tpl.title}.${tpl.file_type === 'application/pdf' ? 'pdf' : 'png'}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+    } catch {
+      window.open(tpl.file_url, '_blank', 'noopener,noreferrer');
+    } finally {
+      setDownloadingId(null);
+    }
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -135,7 +160,7 @@ export function MediaLibraryView({ templates, onRefresh }: MediaLibraryViewProps
   }
 
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 pb-28 md:pb-10 space-y-6">
+    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6 pb-28 md:pb-10 space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-[#012d63]">Biblioteca de Materiais</h1>
@@ -169,73 +194,93 @@ export function MediaLibraryView({ templates, onRefresh }: MediaLibraryViewProps
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {templates.map((tpl) => (
-            <div
-              key={tpl.id}
-              className="rounded-2xl bg-white border border-[#e5e9f0] overflow-hidden shadow-xs hover:shadow-md transition-all flex flex-col"
-            >
-              {/* Preview de mídia */}
-              {tpl.file_url && tpl.file_type?.startsWith('image/') ? (
-                <div className="h-40 bg-[#f6f7f9] border-b border-[#e5e9f0] flex items-center justify-center overflow-hidden">
-                  <img
-                    src={tpl.file_url}
-                    alt={tpl.title}
-                    className="h-full w-full object-cover"
-                  />
-                </div>
-              ) : tpl.file_url ? (
-                <div className="h-28 bg-[#012d63]/[0.04] border-b border-[#e5e9f0] flex flex-col items-center justify-center gap-1.5 px-4">
-                  <FileText className="h-8 w-8 text-[#eb5b29]" />
-                  <span className="text-xs font-semibold text-[#012d63] truncate max-w-full">
-                    {tpl.file_name || 'Documento PDF'}
-                  </span>
-                </div>
-              ) : null}
+        <div className="rounded-2xl bg-white border border-[#e5e9f0] shadow-xs divide-y divide-[#f1f5f9] overflow-hidden">
+          {templates.map((tpl) => {
+            const hasAttachment = Boolean(tpl.file_url);
+            const isImage = Boolean(tpl.file_type?.startsWith('image/'));
 
-              <div className="p-4 flex-1 flex flex-col justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-bold text-[#012d63]">{tpl.title}</h3>
-                  <p className="text-xs text-[#5a6577] whitespace-pre-wrap line-clamp-4 mt-1.5 leading-relaxed">
-                    {tpl.body || <span className="italic text-[#8a94a6]">Sem legenda padrão</span>}
-                  </p>
-                </div>
+            return (
+              <div
+                key={tpl.id}
+                className="px-4 sm:px-5 py-3.5 hover:bg-[#f6f7f9]/80 transition-colors flex items-center justify-between gap-3"
+              >
+                {/* Esquerda: Ícone de tipo + Título grande + 1 linha de descrição */}
+                <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                  <div
+                    title={hasAttachment ? (isImage ? 'Imagem anexa' : 'Arquivo anexo') : 'Somente texto'}
+                    className={`h-10 w-10 rounded-xl flex items-center justify-center shrink-0 ${
+                      hasAttachment
+                        ? 'bg-[#eb5b29]/12 text-[#eb5b29]'
+                        : 'bg-[#012d63]/8 text-[#012d63]'
+                    }`}
+                  >
+                    {hasAttachment ? (
+                      isImage ? (
+                        <ImageIcon className="h-5 w-5" />
+                      ) : (
+                        <Paperclip className="h-5 w-5" />
+                      )
+                    ) : (
+                      <MessageSquareText className="h-5 w-5" />
+                    )}
+                  </div>
 
-                <div className="flex items-center justify-between pt-3 border-t border-[#f1f5f9]">
-                  {tpl.file_url ? (
-                    <a
-                      href={tpl.file_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#012d63] hover:text-[#eb5b29]"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      Abrir anexo
-                    </a>
-                  ) : (
-                    <span className="text-[11px] text-[#8a94a6]">Somente texto</span>
-                  )}
-
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => openEdit(tpl)}
-                      className="p-2 rounded-lg text-[#5a6577] hover:text-[#012d63] hover:bg-[#f6f7f9] cursor-pointer"
-                    >
-                      <Edit3 className="h-4 w-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDelete(tpl)}
-                      className="p-2 rounded-lg text-[#5a6577] hover:text-red-600 hover:bg-red-50 cursor-pointer"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <h3 className="text-sm sm:text-base font-bold text-[#012d63] truncate">
+                        {tpl.title}
+                      </h3>
+                      {hasAttachment && (
+                        <span className="hidden sm:inline-flex items-center gap-1 rounded-md bg-[#f6f7f9] border border-[#e5e9f0] px-1.5 py-0.5 text-[10px] font-semibold text-[#5a6577] shrink-0">
+                          {isImage ? 'Imagem' : 'PDF'}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-[#5a6577] truncate mt-0.5">
+                      {tpl.body
+                        ? tpl.body.replace(/\s+/g, ' ')
+                        : tpl.file_name || 'Sem legenda padrão'}
+                    </p>
                   </div>
                 </div>
+
+                {/* Direita: 3 botões (Download, Editar, Excluir) */}
+                <div className="flex items-center gap-1 shrink-0">
+                  {hasAttachment && (
+                    <button
+                      type="button"
+                      disabled={downloadingId === tpl.id}
+                      onClick={() => handleDownload(tpl)}
+                      title={`Baixar ${tpl.file_name || 'anexo'}`}
+                      className="p-2 rounded-xl text-[#012d63] hover:bg-[#012d63]/10 disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      {downloadingId === tpl.id ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Download className="h-4 w-4" />
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openEdit(tpl)}
+                    title="Editar material"
+                    className="p-2 rounded-xl text-[#5a6577] hover:text-[#012d63] hover:bg-[#eef1f5] transition-colors cursor-pointer"
+                  >
+                    <Edit3 className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDelete(tpl)}
+                    title="Excluir material"
+                    className="p-2 rounded-xl text-[#5a6577] hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

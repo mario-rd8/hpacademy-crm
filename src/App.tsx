@@ -1,8 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Loader2, RefreshCw } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { useCrmData } from './hooks/useCrmData';
-import type { AppTab, Lead } from './types/database.types';
+import { supabase } from './services/supabaseClient';
+import { fetchWhatsAppStatus } from './services/whatsappService';
+import type { AppTab, Lead, WhatsAppConnectionStatus } from './types/database.types';
 import { BottomNav } from './components/BottomNav';
 import { BulkSendModal } from './components/BulkSendModal';
 import { ChatView } from './components/ChatView';
@@ -15,6 +17,7 @@ import { LossReasonModal } from './components/LossReasonModal';
 import { MediaLibraryView } from './components/MediaLibraryView';
 import { NewLeadModal } from './components/NewLeadModal';
 import { SettingsView } from './components/SettingsView';
+import { WhatsAppDisconnectedModal } from './components/WhatsAppDisconnectedModal';
 
 function CrmWorkspace() {
   const { session, loading: authLoading } = useAuth();
@@ -29,6 +32,49 @@ function CrmWorkspace() {
   const [pendingLossMove, setPendingLossMove] = useState<{ lead: Lead; stageId: string } | null>(
     null
   );
+
+  // Monitoramento global da conexão WhatsApp (modal automático se desconectar)
+  const [waInstanceName, setWaInstanceName] = useState<string>('');
+  const [waDisconnectModalOpen, setWaDisconnectModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (!session) return;
+
+    fetchWhatsAppStatus()
+      .then((st) => {
+        if (st.configured) {
+          setWaInstanceName(st.instance_name);
+          if (st.status === 'disconnected') {
+            setWaDisconnectModalOpen(true);
+          }
+        }
+      })
+      .catch(() => {});
+
+    const channel = supabase
+      .channel('app-whatsapp-connection-watch')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'crm', table: 'whatsapp_settings' },
+        (payload) => {
+          const row = payload.new as
+            | { instance_name?: string; status?: WhatsAppConnectionStatus }
+            | undefined;
+          if (!row?.instance_name) return;
+          setWaInstanceName(row.instance_name);
+          if (row.status === 'disconnected') {
+            setWaDisconnectModalOpen(true);
+          } else if (row.status === 'connected') {
+            setWaDisconnectModalOpen(false);
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [session]);
 
   const totalUnreadCount = useMemo(
     () => crm.leads.reduce((sum, l) => sum + (l.unread_count || 0), 0),
@@ -78,12 +124,17 @@ function CrmWorkspace() {
   }
 
   const isChatTab = activeTab === 'chat';
+  const isKanbanTab = activeTab === 'kanban';
   const hideMobileBottomNav = isChatTab && Boolean(activeChatLeadId);
 
   return (
     <div
       className={`${
-        isChatTab ? 'h-dvh overflow-hidden' : 'min-h-dvh'
+        isChatTab
+          ? 'h-dvh overflow-hidden'
+          : isKanbanTab
+            ? 'min-h-dvh md:h-dvh md:overflow-hidden'
+            : 'min-h-dvh'
       } flex flex-col bg-[#f6f7f9]`}
     >
       <Header
@@ -93,7 +144,15 @@ function CrmWorkspace() {
         onOpenNewLead={() => setNewLeadModalStageId(crm.stages[0]?.id || null)}
       />
 
-      <main className={`flex-1 flex flex-col ${isChatTab ? 'min-h-0 overflow-hidden' : ''}`}>
+      <main
+        className={`flex-1 flex flex-col ${
+          isChatTab
+            ? 'min-h-0 overflow-hidden'
+            : isKanbanTab
+              ? 'md:min-h-0 md:overflow-hidden'
+              : ''
+        }`}
+      >
         {crm.loading ? (
           <div className="flex-1 flex items-center justify-center py-20">
             <div className="flex flex-col items-center gap-3">
@@ -147,6 +206,7 @@ function CrmWorkspace() {
             onSelectLead={setActiveChatLeadId}
             onOpenLeadDrawer={(lead) => setSelectedLeadId(lead.id)}
             onRequestMove={handleRequestMove}
+            onWhatsAppDisconnected={() => setWaDisconnectModalOpen(true)}
           />
         ) : activeTab === 'materials' ? (
           <MediaLibraryView templates={crm.templates} onRefresh={crm.refresh} />
@@ -194,6 +254,7 @@ function CrmWorkspace() {
           onToggleTag={crm.toggleLeadTag}
           onDeleteLead={crm.deleteLead}
           onRefreshBoard={crm.refresh}
+          onWhatsAppDisconnected={() => setWaDisconnectModalOpen(true)}
         />
       )}
 
@@ -228,6 +289,16 @@ function CrmWorkspace() {
           templates={crm.templates}
           onClose={() => setBulkSendOpen(false)}
           onSuccess={() => setSelectedLeadIds([])}
+          onWhatsAppDisconnected={() => setWaDisconnectModalOpen(true)}
+        />
+      )}
+
+      {/* Modal automático de instância WhatsApp desconectada */}
+      {waDisconnectModalOpen && (
+        <WhatsAppDisconnectedModal
+          instanceName={waInstanceName}
+          onDismiss={() => setWaDisconnectModalOpen(false)}
+          onReconnected={() => setWaDisconnectModalOpen(false)}
         />
       )}
     </div>

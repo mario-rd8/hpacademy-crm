@@ -1174,6 +1174,108 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // 1.1.1. Listar instâncias já cadastradas direto da Evolution API
+    if (req.method === 'GET' && urlPath === '/api/whatsapp/instances') {
+      const user = await verifySupabaseJwt(req);
+      if (!user) return sendJson(res, 401, { error: 'Não autorizado' });
+
+      const evoRes = await evolutionRequest('/instance/fetchInstances');
+      if (!evoRes.ok || !Array.isArray(evoRes.data)) {
+        return sendJson(res, 502, {
+          error: 'Não foi possível consultar as instâncias cadastradas na Evolution API.',
+        });
+      }
+
+      const instances = evoRes.data
+        .map((item) => {
+          const name = String(item?.name || item?.instance?.instanceName || '').trim();
+          const ownerPhone = onlyDigits(
+            item?.number || String(item?.ownerJid || '').split('@')[0] || ''
+          );
+          return {
+            name,
+            profileName: String(item?.profileName || '').trim(),
+            phone: ownerPhone ? normalizePhoneBr(ownerPhone) : '',
+            status: mapConnectionState(item?.connectionStatus || item?.instance?.state),
+          };
+        })
+        .filter((i) => Boolean(i.name));
+
+      return sendJson(res, 200, { instances });
+    }
+
+    // 1.1.2. Selecionar uma instância já existente na Evolution API como ativa do CRM
+    if (req.method === 'POST' && urlPath === '/api/whatsapp/select') {
+      const user = await verifySupabaseJwt(req);
+      if (!user) return sendJson(res, 401, { error: 'Não autorizado' });
+
+      const body = await readJsonBody(req);
+      const instanceName = String(body.instanceName || body.instance_name || '').trim();
+      if (!instanceName) {
+        return sendJson(res, 400, { error: 'Selecione uma instância válida.' });
+      }
+
+      const stateRes = await evolutionRequest(
+        `/instance/connectionState/${encodeURIComponent(instanceName)}`
+      );
+      const liveStatus = stateRes.ok
+        ? mapConnectionState(stateRes.data?.instance?.state || stateRes.data?.state)
+        : 'disconnected';
+
+      const cleanPhone = body.phone ? normalizePhoneBr(body.phone) : '';
+
+      // Garante webhook do CRM ativo na instância selecionada
+      const webhookUrl = `${CRM_PUBLIC_URL}/api/webhooks/evolution`;
+      await evolutionRequest(`/webhook/set/${encodeURIComponent(instanceName)}`, {
+        method: 'POST',
+        body: {
+          webhook: {
+            enabled: true,
+            url: webhookUrl,
+            webhookByEvents: false,
+            webhookBase64: false,
+            events: ['MESSAGES_UPSERT', 'MESSAGES_UPDATE', 'CONNECTION_UPDATE'],
+          },
+        },
+      }).catch(() => {});
+
+      let qrPayload = { qrcode: null, pairingCode: null };
+      let finalStatus = liveStatus;
+
+      if (liveStatus !== 'connected') {
+        const connectRes = await evolutionRequest(
+          `/instance/connect/${encodeURIComponent(instanceName)}`
+        );
+        if (connectRes.ok) {
+          qrPayload = extractQrCodeData(connectRes.data);
+          if (qrPayload.qrcode) finalStatus = 'connecting';
+        }
+      }
+
+      await supabaseRest('whatsapp_settings', {
+        method: 'POST',
+        prefer: 'resolution=merge-duplicates',
+        body: {
+          id: true,
+          instance_name: instanceName,
+          phone: cleanPhone,
+          status: finalStatus,
+        },
+      });
+
+      invalidateActiveInstanceCache();
+
+      return sendJson(res, 200, {
+        alreadyConnected: finalStatus === 'connected',
+        configured: true,
+        instance_name: instanceName,
+        phone: cleanPhone,
+        status: finalStatus,
+        qrcode: qrPayload.qrcode,
+        pairingCode: qrPayload.pairingCode,
+      });
+    }
+
     // 1.2. Gestão da Instância WhatsApp: Gerar novo QR Code para reconectar instância ativa
     if (req.method === 'POST' && urlPath === '/api/whatsapp/reconnect') {
       const user = await verifySupabaseJwt(req);

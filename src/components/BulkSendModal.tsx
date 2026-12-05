@@ -4,15 +4,23 @@ import { useAuth } from '../context/AuthContext';
 import { sendBulkMessages } from '../services/webhookService';
 import type { Lead, MediaTemplate } from '../types/database.types';
 import { applyTemplateVariables, formatPhoneMask } from '../utils/phone';
+import { isDisconnectionError, toFriendlyWhatsAppError } from '../utils/friendlyErrors';
 
 interface BulkSendModalProps {
   leads: Lead[];
   templates: MediaTemplate[];
   onClose: () => void;
   onSuccess: () => void;
+  onWhatsAppDisconnected?: () => void;
 }
 
-export function BulkSendModal({ leads, templates, onClose, onSuccess }: BulkSendModalProps) {
+export function BulkSendModal({
+  leads,
+  templates,
+  onClose,
+  onSuccess,
+  onWhatsAppDisconnected,
+}: BulkSendModalProps) {
   const { displayName } = useAuth();
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(templates[0]?.id || '');
   const [customMessage, setCustomMessage] = useState('');
@@ -51,7 +59,8 @@ export function BulkSendModal({ leads, templates, onClose, onSuccess }: BulkSend
         onClose();
       }, 1200);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao enviar lote para fila.');
+      setError(toFriendlyWhatsAppError(err));
+      if (isDisconnectionError(err)) onWhatsAppDisconnected?.();
     } finally {
       setSending(false);
     }

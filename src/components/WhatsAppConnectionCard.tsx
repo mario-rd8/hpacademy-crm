@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Loader2,
   Phone,
+  Plus,
   QrCode,
   RefreshCw,
   Smartphone,
@@ -14,12 +15,16 @@ import {
 import { supabase } from '../services/supabaseClient';
 import {
   createWhatsAppInstance,
+  fetchEvolutionInstances,
   fetchWhatsAppStatus,
   reconnectWhatsAppInstance,
   sanitizeInstanceSlug,
+  selectWhatsAppInstance,
+  type EvolutionInstanceItem,
 } from '../services/whatsappService';
 import type { WhatsAppConnectionStatus, WhatsAppSettings } from '../types/database.types';
 import { formatPhoneMask, isValidBrPhone } from '../utils/phone';
+import { toFriendlyWhatsAppError } from '../utils/friendlyErrors';
 
 const STATUS_UI: Record<
   WhatsAppConnectionStatus,
@@ -49,8 +54,13 @@ export function WhatsAppConnectionCard() {
   const [error, setError] = useState<string | null>(null);
   const [successToast, setSuccessToast] = useState<string | null>(null);
 
-  // Modal Nova Instância / Trocar Número
+  // Modal Escolher / Criar Instância
   const [formOpen, setFormOpen] = useState(false);
+  const [modalMode, setModalMode] = useState<'existing' | 'new'>('existing');
+  const [evoInstances, setEvoInstances] = useState<EvolutionInstanceItem[]>([]);
+  const [loadingInstances, setLoadingInstances] = useState(false);
+  const [selectingName, setSelectingName] = useState<string | null>(null);
+
   const [instanceInput, setInstanceInput] = useState('');
   const [phoneInput, setPhoneInput] = useState('');
   const [submittingForm, setSubmittingForm] = useState(false);
@@ -71,7 +81,7 @@ export function WhatsAppConnectionCard() {
       return data;
     } catch (err) {
       if (!silent) {
-        setError(err instanceof Error ? err.message : 'Erro ao verificar conexão WhatsApp.');
+        setError(toFriendlyWhatsAppError(err));
       }
       return null;
     } finally {
@@ -93,7 +103,12 @@ export function WhatsAppConnectionCard() {
         { event: '*', schema: 'crm', table: 'whatsapp_settings' },
         (payload) => {
           const row = payload.new as
-            | { instance_name?: string; phone?: string; status?: WhatsAppConnectionStatus; updated_at?: string }
+            | {
+                instance_name?: string;
+                phone?: string;
+                status?: WhatsAppConnectionStatus;
+                updated_at?: string;
+              }
             | undefined;
           if (!row?.instance_name) return;
           setSettings({
@@ -131,12 +146,25 @@ export function WhatsAppConnectionCard() {
     return () => window.clearInterval(timer);
   }, [qrModalOpen, loadStatus]);
 
-  // Auto-oculta confirmação de sucesso após 6 segundos
   useEffect(() => {
     if (!successToast) return;
     const t = window.setTimeout(() => setSuccessToast(null), 6000);
     return () => window.clearTimeout(t);
   }, [successToast]);
+
+  async function loadEvolutionList() {
+    setLoadingInstances(true);
+    setFormError(null);
+    try {
+      const list = await fetchEvolutionInstances();
+      setEvoInstances(list);
+      if (list.length === 0) setModalMode('new');
+    } catch (err) {
+      setFormError(toFriendlyWhatsAppError(err));
+    } finally {
+      setLoadingInstances(false);
+    }
+  }
 
   async function handleReconnect() {
     setError(null);
@@ -153,7 +181,7 @@ export function WhatsAppConnectionCard() {
       setQrModalOpen(true);
       await loadStatus(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Não foi possível gerar o QR Code.');
+      setError(toFriendlyWhatsAppError(err));
     } finally {
       setLoadingQr(false);
     }
@@ -163,7 +191,41 @@ export function WhatsAppConnectionCard() {
     setInstanceInput('');
     setPhoneInput('');
     setFormError(null);
+    setModalMode('existing');
     setFormOpen(true);
+    loadEvolutionList();
+  }
+
+  async function handleSelectExisting(inst: EvolutionInstanceItem) {
+    setFormError(null);
+    setSelectingName(inst.name);
+    try {
+      const res = await selectWhatsAppInstance({
+        instanceName: inst.name,
+        phone: inst.phone,
+      });
+      setFormOpen(false);
+      setSettings({
+        configured: true,
+        instance_name: res.instance_name || inst.name,
+        phone: res.phone || inst.phone,
+        status: res.status,
+        updated_at: new Date().toISOString(),
+      });
+      if (res.alreadyConnected || res.status === 'connected') {
+        setSuccessToast(`Instância "${inst.name}" ativada e conectada!`);
+      } else if (res.qrcode) {
+        setQrImage(res.qrcode);
+        setPairingCode(res.pairingCode || null);
+        setQrModalOpen(true);
+      } else {
+        setSuccessToast(`Instância "${inst.name}" selecionada. Clique em "Gerar QR Code" para conectar.`);
+      }
+    } catch (err) {
+      setFormError(toFriendlyWhatsAppError(err));
+    } finally {
+      setSelectingName(null);
+    }
   }
 
   async function handleCreateInstance(e: FormEvent) {
@@ -202,7 +264,7 @@ export function WhatsAppConnectionCard() {
         setSuccessToast('Instância criada! Clique em "Gerar QR Code" se o código não aparecer.');
       }
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Erro ao criar instância.');
+      setFormError(toFriendlyWhatsAppError(err));
     } finally {
       setSubmittingForm(false);
     }
@@ -223,7 +285,7 @@ export function WhatsAppConnectionCard() {
               Conexão WhatsApp (Evolution API)
             </h2>
             <p className="text-xs text-[#5a6577]">
-              Instância ativa usada nos disparos individuais e em massa do CRM.
+              Instância ativa usada nos disparos individuais, em massa e no chat.
             </p>
           </div>
         </div>
@@ -247,7 +309,7 @@ export function WhatsAppConnectionCard() {
       )}
 
       {error && (
-        <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-medium text-red-700">
+        <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs font-medium text-amber-900">
           {error}
         </div>
       )}
@@ -264,7 +326,7 @@ export function WhatsAppConnectionCard() {
             <div>
               <p className="text-sm font-bold text-[#012d63]">Nenhuma instância configurada</p>
               <p className="text-xs text-[#5a6577] mt-0.5">
-                Cadastre o número comercial da HP Academy para ativar os disparos pelo CRM.
+                Escolha uma instância da Evolution API ou cadastre um novo número comercial.
               </p>
             </div>
           </div>
@@ -274,7 +336,7 @@ export function WhatsAppConnectionCard() {
             className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#eb5b29] hover:bg-[#d44d1f] text-white px-4 py-2.5 text-xs font-bold shadow-sm shadow-[#eb5b29]/25 cursor-pointer shrink-0"
           >
             <QrCode className="h-4 w-4" />
-            Conectar WhatsApp
+            Escolher instância
           </button>
         </div>
       ) : (
@@ -325,28 +387,26 @@ export function WhatsAppConnectionCard() {
                 className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#012d63] hover:bg-[#001f47] text-white px-4 py-2.5 text-xs font-bold cursor-pointer"
               >
                 <Phone className="h-3.5 w-3.5" />
-                Trocar número
+                Trocar instância
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Modal / Bottom Sheet: Nova Instância / Trocar Número */}
+      {/* Modal / Bottom Sheet: Escolher Instância da Evolution ou Criar Nova */}
       {formOpen && (
         <div className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-[#012d63]/45 backdrop-blur-xs">
-          <div className="w-full md:max-w-md rounded-t-3xl md:rounded-3xl bg-white shadow-2xl border border-[#e5e9f0] animate-sheet-up max-h-[92dvh] flex flex-col">
+          <div className="w-full md:max-w-lg rounded-t-3xl md:rounded-3xl bg-white shadow-2xl border border-[#e5e9f0] animate-sheet-up max-h-[92dvh] flex flex-col">
             <div className="md:hidden flex justify-center pt-3 pb-1">
               <div className="h-1.5 w-12 rounded-full bg-[#cbd5e1]" />
             </div>
 
             <div className="flex items-center justify-between px-6 py-4 border-b border-[#e5e9f0]">
               <div>
-                <h3 className="text-base font-bold text-[#012d63]">
-                  {settings?.configured ? 'Trocar número WhatsApp' : 'Nova instância WhatsApp'}
-                </h3>
+                <h3 className="text-base font-bold text-[#012d63]">Instância WhatsApp</h3>
                 <p className="text-xs text-[#5a6577]">
-                  O CRM opera com 1 número ativo por vez.
+                  Selecione uma instância cadastrada na Evolution API ou crie uma nova.
                 </p>
               </div>
               <button
@@ -358,84 +418,188 @@ export function WhatsAppConnectionCard() {
               </button>
             </div>
 
-            <form onSubmit={handleCreateInstance} className="p-6 space-y-4 overflow-y-auto">
-              {settings?.configured && (
-                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-3 flex items-start gap-2.5 text-xs text-amber-900">
-                  <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
-                  <span>
-                    Ao confirmar, a instância atual (<strong>{settings.instance_name}</strong>) será
-                    substituída por este novo número em todos os disparos do CRM.
-                  </span>
-                </div>
-              )}
-
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#5a6577] mb-1.5">
-                  Nome da instância
-                </label>
-                <input
-                  type="text"
-                  autoFocus
-                  placeholder="Ex: hp-comercial-01"
-                  value={instanceInput}
-                  onChange={(e) => setInstanceInput(e.target.value)}
-                  className="w-full rounded-xl border border-[#e5e9f0] bg-[#f6f7f9] px-3.5 py-3 text-sm font-medium text-[#0f1f38] focus:border-[#012d63] focus:bg-white focus:outline-none"
-                />
-                {sanitizedPreview && (
-                  <p className="text-[11px] text-[#8a94a6] mt-1">
-                    Identificador na Evolution API:{' '}
-                    <code className="font-mono font-semibold text-[#012d63]">
-                      {sanitizedPreview}
-                    </code>
-                  </p>
-                )}
+            {/* Abas: Cadastradas na Evolution vs Criar Nova */}
+            <div className="px-6 pt-4">
+              <div className="grid grid-cols-2 gap-1 bg-[#f6f7f9] p-1 rounded-xl border border-[#e5e9f0]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModalMode('existing');
+                    if (evoInstances.length === 0) loadEvolutionList();
+                  }}
+                  className={`py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    modalMode === 'existing'
+                      ? 'bg-white text-[#012d63] shadow-xs'
+                      : 'text-[#5a6577]'
+                  }`}
+                >
+                  Instâncias da Evolution
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setModalMode('new')}
+                  className={`py-2 rounded-lg text-xs font-bold transition-all cursor-pointer inline-flex items-center justify-center gap-1 ${
+                    modalMode === 'new' ? 'bg-white text-[#012d63] shadow-xs' : 'text-[#5a6577]'
+                  }`}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Criar nova
+                </button>
               </div>
+            </div>
 
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#5a6577] mb-1.5">
-                  Novo número (WhatsApp)
-                </label>
-                <div className="relative">
-                  <Phone className="h-4 w-4 text-[#8a94a6] absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="tel"
-                    inputMode="numeric"
-                    placeholder="(81) 99999-9999"
-                    value={phoneInput}
-                    onChange={(e) => setPhoneInput(formatPhoneMask(e.target.value))}
-                    className="w-full rounded-xl border border-[#e5e9f0] bg-[#f6f7f9] pl-10 pr-4 py-3 text-sm font-medium text-[#0f1f38] tabular-nums focus:border-[#012d63] focus:bg-white focus:outline-none"
-                  />
-                </div>
-              </div>
-
+            <div className="p-6 space-y-4 overflow-y-auto safe-pb">
               {formError && (
-                <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-medium text-red-700">
+                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs font-medium text-amber-900">
                   {formError}
                 </div>
               )}
 
-              <div className="flex items-center gap-3 pt-2 safe-pb">
-                <button
-                  type="button"
-                  onClick={() => setFormOpen(false)}
-                  className="flex-1 rounded-xl border border-[#e5e9f0] py-3 text-sm font-semibold text-[#5a6577] hover:bg-[#f6f7f9] cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingForm}
-                  className="flex-1 flex items-center justify-center gap-2 rounded-xl bg-[#eb5b29] hover:bg-[#d44d1f] text-white py-3 text-sm font-bold shadow-md shadow-[#eb5b29]/25 disabled:opacity-60 cursor-pointer"
-                >
-                  {submittingForm ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
+              {modalMode === 'existing' ? (
+                <div className="space-y-2.5">
+                  {loadingInstances ? (
+                    <div className="py-10 flex flex-col items-center gap-2 text-xs text-[#5a6577]">
+                      <Loader2 className="h-5 w-5 animate-spin text-[#012d63]" />
+                      Buscando instâncias na Evolution API...
+                    </div>
+                  ) : evoInstances.length === 0 ? (
+                    <div className="rounded-2xl border border-dashed border-[#cbd5e1] p-6 text-center space-y-2">
+                      <p className="text-xs font-semibold text-[#5a6577]">
+                        Nenhuma instância encontrada na Evolution API.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setModalMode('new')}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#eb5b29] text-white px-4 py-2 text-xs font-bold cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        Criar primeira instância
+                      </button>
+                    </div>
                   ) : (
-                    <QrCode className="h-4 w-4" />
+                    evoInstances.map((inst) => {
+                      const isCurrent = settings?.instance_name === inst.name;
+                      const stUi = STATUS_UI[inst.status];
+                      const busy = selectingName === inst.name;
+                      return (
+                        <button
+                          key={inst.name}
+                          type="button"
+                          disabled={Boolean(selectingName)}
+                          onClick={() => handleSelectExisting(inst)}
+                          className={`w-full text-left rounded-2xl border p-3.5 transition-all flex items-center justify-between gap-3 cursor-pointer ${
+                            isCurrent
+                              ? 'border-[#012d63] bg-[#012d63]/[0.04]'
+                              : 'border-[#e5e9f0] bg-[#f6f7f9] hover:border-[#012d63]/40 hover:bg-white'
+                          }`}
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-bold text-[#012d63] truncate">
+                                {inst.name}
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${stUi.badgeClass}`}
+                              >
+                                <span className={`h-1.5 w-1.5 rounded-full ${stUi.dotClass}`} />
+                                {stUi.label}
+                              </span>
+                            </div>
+                            <p className="text-xs text-[#5a6577] truncate">
+                              {inst.profileName ? `${inst.profileName} · ` : ''}
+                              {inst.phone ? formatPhoneMask(inst.phone) : 'Sem número vinculado'}
+                            </p>
+                          </div>
+
+                          <span className="shrink-0 rounded-xl bg-[#012d63] text-white px-3 py-1.5 text-[11px] font-bold inline-flex items-center gap-1">
+                            {busy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : isCurrent ? (
+                              'Ativa'
+                            ) : (
+                              'Usar esta'
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })
                   )}
-                  Criar e Gerar QR Code
-                </button>
-              </div>
-            </form>
+                </div>
+              ) : (
+                <form onSubmit={handleCreateInstance} className="space-y-4">
+                  {settings?.configured && (
+                    <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-3 flex items-start gap-2.5 text-xs text-amber-900">
+                      <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                      <span>
+                        Ao confirmar, a instância atual (<strong>{settings.instance_name}</strong>)
+                        será substituída por este novo número em todos os disparos do CRM.
+                      </span>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-xs font-semibold uppercase tracking-wider text-[#5a6577] mb-1.5">
+                      Nome da instância
+                    </label>
+                    <input
+                      type="text"
+                      autoFocus
+                      placeholder="Ex: hp-comercial-01"
+                      value={instanceInput}
+                      onChange={(e) => setInstanceInput(e.target.value)}
+                      className="w-full rounded-xl border border-[#e5e9f0] bg-[#f6f7f9] px-3.5 py-3 text-sm font-medium text-[#0f1f38] focus:border-[#012d63] focus:bg-white focus:outline-none"
+                    />
+                    {sanitizedPreview && (
+                      <p className="text-[11px] text-[#8a94a6] mt-1">
+                        Identificador na Evolution API:{' '}
+                        <code className="font-mono font-semibold text-[#012d63]">
+                          {sanitizedPreview}
+                        </code>
+                      </p>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold uppercase tracking-wider text-[#5a6577] mb-1.5">
+                      Novo número (WhatsApp)
+                    </label>
+                    <div className="relative">
+                      <Phone className="h-4 w-4 text-[#8a94a6] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="tel"
+                        inputMode="numeric"
+                        placeholder="(81) 99999-9999"
+                        value={phoneInput}
+                        onChange={(e) => setPhoneInput(formatPhoneMask(e.target.value))}
+                        className="w-full rounded-xl border border-[#e5e9f0] bg-[#f6f7f9] pl-10 pr-4 py-3 text-sm font-medium text-[#0f1f38] tabular-nums focus:border-[#012d63] focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setFormOpen(false)}
+                      className="flex-1 rounded-xl border border-[#e5e9f0] py-3 text-sm font-semibold text-[#5a6577] hover:bg-[#f6f7f9] cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={submittingForm}
+                      className="flex-1 flex items-center justify-center gap-2 rounded-xl bg-[#eb5b29] hover:bg-[#d44d1f] text-white py-3 text-sm font-bold shadow-md shadow-[#eb5b29]/25 disabled:opacity-60 cursor-pointer"
+                    >
+                      {submittingForm ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <QrCode className="h-4 w-4" />
+                      )}
+                      Criar e Gerar QR Code
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
           </div>
         </div>
       )}

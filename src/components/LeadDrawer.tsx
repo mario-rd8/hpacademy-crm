@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  ExternalLink,
   FileText,
   Globe,
   Link2,
@@ -24,6 +25,11 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { crmDb, supabase } from '../services/supabaseClient';
 import { sendSingleMessage } from '../services/webhookService';
+import {
+  ADM_RESERVAS_URL,
+  getOrCreateReservationLink,
+} from '../services/reservationService';
+import { isDisconnectionError, toFriendlyWhatsAppError } from '../utils/friendlyErrors';
 import type {
   EnrollmentStatus,
   Lead,
@@ -64,6 +70,7 @@ interface LeadDrawerProps {
   onToggleTag: (leadId: string, tagId: string, hasTag: boolean) => Promise<void>;
   onDeleteLead: (leadId: string) => Promise<void>;
   onRefreshBoard: () => Promise<void>;
+  onWhatsAppDisconnected?: () => void;
 }
 
 const STATUS_BADGE: Record<MessageStatus, { label: string; className: string }> = {
@@ -73,8 +80,6 @@ const STATUS_BADGE: Record<MessageStatus, { label: string; className: string }> 
   read: { label: 'Lido', className: 'bg-emerald-100 text-emerald-800' },
   error: { label: 'Erro', className: 'bg-red-50 text-red-700' },
 };
-
-const ADM_BASE_URL = 'https://adm.hpacademy.com.br';
 
 export function LeadDrawer({
   lead,
@@ -88,6 +93,7 @@ export function LeadDrawer({
   onToggleTag,
   onDeleteLead,
   onRefreshBoard,
+  onWhatsAppDisconnected,
 }: LeadDrawerProps) {
   const { user, displayName } = useAuth();
 
@@ -208,49 +214,21 @@ export function LeadDrawer({
     setGeneratingLink(true);
     setReservationError(null);
     try {
-      const admDb = supabase.schema('adm');
-      const { data: existingList, error: checkErr } = await admDb
-        .from('reservations')
-        .select('id, token, status')
-        .eq('lead_id', lead.id)
-        .in('status', ['link_gerado', 'reserva_pendente', 'convertida'])
-        .order('created_at', { ascending: false })
-        .limit(1);
+      const result = await getOrCreateReservationLink({
+        leadId: lead.id,
+        leadName: name.trim() || lead.name,
+        leadPhone: lead.phone,
+        userId: user?.id ?? null,
+      });
 
-      if (checkErr) throw new Error(checkErr.message);
+      setReservationStatus(result.status);
+      setReservationLink(result.url);
 
-      const existing = existingList?.[0];
-      if (existing && (existing.status === 'reserva_pendente' || existing.status === 'convertida')) {
-        setReservationStatus(existing.status);
-        setReservationLink(`${ADM_BASE_URL}/reserva/${existing.token}`);
-        return;
+      if (!result.alreadyFilled) {
+        await navigator.clipboard.writeText(result.url).catch(() => {});
+        setCopiedLink(true);
+        setTimeout(() => setCopiedLink(false), 2000);
       }
-
-      let token = existing?.token as string | undefined;
-      if (!token) {
-        const { data: created, error: insErr } = await admDb
-          .from('reservations')
-          .insert({
-            source: 'crm_link',
-            lead_id: lead.id,
-            status: 'link_gerado',
-            prefill_name: name.trim() || lead.name,
-            prefill_phone: lead.phone,
-            created_by: user?.id ?? null,
-          })
-          .select('token, status')
-          .single();
-
-        if (insErr) throw new Error(insErr.message);
-        token = created.token;
-      }
-
-      const fullUrl = `${ADM_BASE_URL}/reserva/${token}`;
-      setReservationStatus('link_gerado');
-      setReservationLink(fullUrl);
-      await navigator.clipboard.writeText(fullUrl).catch(() => {});
-      setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 2000);
     } catch (err) {
       setReservationError(
         err instanceof Error ? err.message : 'Não foi possível gerar o link de reserva.'
@@ -321,7 +299,8 @@ export function LeadDrawer({
       setCustomMessage('');
       await fetchDetails();
     } catch (err) {
-      setMsgError(err instanceof Error ? err.message : 'Erro ao disparar mensagem.');
+      setMsgError(toFriendlyWhatsAppError(err));
+      if (isDisconnectionError(err)) onWhatsAppDisconnected?.();
       await fetchDetails();
     } finally {
       setSendingMsg(false);
@@ -585,11 +564,22 @@ export function LeadDrawer({
               {reservationLink && (
                 <div className="rounded-xl border border-[#eb5b29]/30 bg-[#eb5b29]/6 p-3 space-y-2">
                   {reservationStatus === 'reserva_pendente' || reservationStatus === 'convertida' ? (
-                    <p className="text-xs font-bold text-emerald-700 flex items-center gap-1.5">
+                    <p className="text-xs font-bold text-emerald-700 flex items-center gap-1.5 flex-wrap">
                       <CheckCircle2 className="h-4 w-4 shrink-0" />
-                      {reservationStatus === 'convertida'
-                        ? 'Reserva já convertida em matrícula no ADM!'
-                        : 'O responsável já preencheu a reserva! Confira na aba Reservas do ADM.'}
+                      <span>
+                        {reservationStatus === 'convertida'
+                          ? 'Reserva já convertida em matrícula no ADM!'
+                          : 'O responsável já preencheu a reserva! Confira na aba Reservas do ADM.'}
+                      </span>
+                      <a
+                        href={ADM_RESERVAS_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Abrir ADM HP Academy"
+                        className="inline-flex items-center justify-center p-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-800 transition-colors"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
                     </p>
                   ) : (
                     <>
@@ -776,8 +766,8 @@ export function LeadDrawer({
                           </p>
                         )}
                         {log.status === 'error' && log.error_detail && (
-                          <p className="text-[11px] font-medium text-red-600 bg-red-50 rounded-lg px-2.5 py-1.5">
-                            {log.error_detail}
+                          <p className="text-[11px] font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                            {toFriendlyWhatsAppError(log.error_detail)}
                           </p>
                         )}
                       </div>

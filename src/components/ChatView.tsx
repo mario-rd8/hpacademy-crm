@@ -4,12 +4,15 @@ import {
   ArrowLeft,
   Check,
   CheckCheck,
+  CheckCircle2,
   ChevronDown,
   Clock,
   Download,
+  ExternalLink,
   FileText,
   Image as ImageIcon,
   Kanban,
+  Link2,
   Loader2,
   MessageCircle,
   Mic,
@@ -32,6 +35,12 @@ import {
   sendChatMessage,
   uploadChatAttachment,
 } from '../services/chatService';
+import {
+  ADM_RESERVAS_URL,
+  buildReservationWhatsAppText,
+  getOrCreateReservationLink,
+} from '../services/reservationService';
+import { isDisconnectionError, toFriendlyWhatsAppError } from '../utils/friendlyErrors';
 import type {
   ChatMessage,
   Lead,
@@ -54,6 +63,7 @@ interface ChatViewProps {
   onSelectLead: (leadId: string | null) => void;
   onOpenLeadDrawer: (lead: Lead) => void;
   onRequestMove: (lead: Lead, targetStageId: string) => void;
+  onWhatsAppDisconnected?: () => void;
 }
 
 function getInitials(name: string): string {
@@ -238,8 +248,9 @@ export function ChatView({
   onSelectLead,
   onOpenLeadDrawer,
   onRequestMove,
+  onWhatsAppDisconnected,
 }: ChatViewProps) {
-  const { displayName } = useAuth();
+  const { user, displayName } = useAuth();
 
   // Filtros da coluna esquerda
   const [search, setSearch] = useState('');
@@ -252,6 +263,8 @@ export function ChatView({
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [sendingReservationLink, setSendingReservationLink] = useState(false);
+  const [reservationNotice, setReservationNotice] = useState<string | null>(null);
 
   // Dropdown etapa no cabeçalho
   const [stageMenuOpen, setStageMenuOpen] = useState(false);
@@ -335,6 +348,7 @@ export function ChatView({
     setStageMenuOpen(false);
     setLibraryOpen(false);
     setPendingFile(null);
+    setReservationNotice(null);
     loadMessages(selectedLeadId);
 
     const target = leads.find((l) => l.id === selectedLeadId);
@@ -420,9 +434,50 @@ export function ChatView({
       setDraft('');
       setPendingFile(null);
     } catch (err) {
-      setSendError(err instanceof Error ? err.message : 'Erro ao enviar mensagem.');
+      setSendError(toFriendlyWhatsAppError(err));
+      if (isDisconnectionError(err)) onWhatsAppDisconnected?.();
     } finally {
       setSending(false);
+    }
+  }
+
+  async function handleSendReservationLink() {
+    if (!activeLead || sending || sendingReservationLink) return;
+    setSendingReservationLink(true);
+    setSendError(null);
+    setReservationNotice(null);
+    try {
+      const result = await getOrCreateReservationLink({
+        leadId: activeLead.id,
+        leadName: activeLead.name,
+        leadPhone: activeLead.phone,
+        userId: user?.id ?? null,
+      });
+
+      if (result.alreadyFilled) {
+        setReservationNotice(
+          result.status === 'convertida'
+            ? 'Reserva já convertida em matrícula no ADM!'
+            : 'O responsável já preencheu a reserva! Confira na aba Reservas do ADM.'
+        );
+        return;
+      }
+
+      const text = buildReservationWhatsAppText(activeLead.name, result.url);
+      const saved = await sendChatMessage({
+        leadId: activeLead.id,
+        phone: activeLead.phone,
+        text,
+        sentBy: displayName,
+      });
+      if (saved) {
+        setMessages((prev) => (prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]));
+      }
+    } catch (err) {
+      setSendError(toFriendlyWhatsAppError(err));
+      if (isDisconnectionError(err)) onWhatsAppDisconnected?.();
+    } finally {
+      setSendingReservationLink(false);
     }
   }
 
@@ -447,7 +502,8 @@ export function ChatView({
         setMessages((prev) => (prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]));
       }
     } catch (err) {
-      setSendError(err instanceof Error ? err.message : 'Erro ao enviar material.');
+      setSendError(toFriendlyWhatsAppError(err));
+      if (isDisconnectionError(err)) onWhatsAppDisconnected?.();
     } finally {
       setSending(false);
     }
@@ -534,7 +590,8 @@ export function ChatView({
         setMessages((prev) => (prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]));
       }
     } catch (err) {
-      setSendError(err instanceof Error ? err.message : 'Erro ao enviar áudio.');
+      setSendError(toFriendlyWhatsAppError(err));
+      if (isDisconnectionError(err)) onWhatsAppDisconnected?.();
     } finally {
       setSending(false);
     }
@@ -900,11 +957,37 @@ export function ChatView({
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Erro de envio */}
+            {/* Erro de envio (mensagem amigável) */}
             {sendError && (
-              <div className="mx-4 mb-2 rounded-xl bg-red-50 border border-red-200 px-3.5 py-2 text-xs font-medium text-red-700 flex items-center justify-between gap-2">
+              <div className="mx-4 mb-2 rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs font-medium text-amber-900 flex items-center justify-between gap-2">
                 <span>{sendError}</span>
-                <button type="button" onClick={() => setSendError(null)} className="cursor-pointer">
+                <button type="button" onClick={() => setSendError(null)} className="cursor-pointer shrink-0">
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            )}
+
+            {/* Aviso de reserva já preenchida com link direto para o ADM */}
+            {reservationNotice && (
+              <div className="mx-4 mb-2 rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs font-bold text-emerald-800 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                  <span>{reservationNotice}</span>
+                  <a
+                    href={ADM_RESERVAS_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="Abrir ADM HP Academy"
+                    className="inline-flex items-center justify-center p-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-800 transition-colors"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReservationNotice(null)}
+                  className="cursor-pointer shrink-0 text-emerald-700"
+                >
                   <X className="h-4 w-4" />
                 </button>
               </div>
@@ -1051,6 +1134,22 @@ export function ChatView({
                     }`}
                   >
                     <Star className={`h-5 w-5 ${libraryOpen ? 'fill-[#eb5b29]' : ''}`} />
+                  </button>
+
+                  {/* Link de Reserva de Vaga (ao lado da estrelinha, só ícone) */}
+                  <button
+                    type="button"
+                    disabled={sendingReservationLink || sending}
+                    title="Enviar link de reserva de vaga"
+                    aria-label="Enviar link de reserva de vaga"
+                    onClick={handleSendReservationLink}
+                    className="h-10 w-10 shrink-0 rounded-xl flex items-center justify-center text-[#5a6577] hover:text-[#eb5b29] hover:bg-[#eb5b29]/10 disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    {sendingReservationLink ? (
+                      <Loader2 className="h-5 w-5 animate-spin text-[#eb5b29]" />
+                    ) : (
+                      <Link2 className="h-5 w-5" />
+                    )}
                   </button>
 
                   {/* Campo de texto */}
